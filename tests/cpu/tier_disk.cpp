@@ -190,6 +190,53 @@ void test_persistence_across_reopen() {
     }
 }
 
+void test_warmed_prefix_survives_conversation_parking() {
+    test::TempDir tmp("disk_warm");
+    const auto fp = make_fp();
+    auto store = disk::open(tmp.path(), 512, fp);
+
+    auto warm = make_entry({10, 20, 30}, {7, 8});
+    warm.warmed_prefix = true;
+    const auto warm_blob = make_blob(128, 1);
+    const auto chat_blob = make_blob(256, 2);
+    const auto warm_id = disk::put(*store, warm, warm_blob);
+    SEPPIA_TEST_CHECK(warm_id.has_value());
+    const auto chat_a = disk::put(*store, make_entry({10, 20, 30, 40}), chat_blob);
+    SEPPIA_TEST_CHECK(chat_a.has_value());
+
+    const std::vector<int32_t> chat_b_prompt{10, 20, 30, 50};
+    const auto hit = store->find_prefix(chat_b_prompt, 2);
+    SEPPIA_TEST_CHECK(hit.has_value());
+    SEPPIA_TEST_EQ(hit->id, *warm_id);
+    SEPPIA_TEST_EQ(hit->matched_tokens, 3);
+
+    const auto chat_b = disk::put(*store, make_entry({10, 20, 30, 50}), chat_blob);
+    SEPPIA_TEST_CHECK(chat_b.has_value());
+    SEPPIA_TEST_CHECK(store->meta(*chat_a) == nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*warm_id) != nullptr);
+
+    const auto exact = disk::put(*store, make_entry({10, 20, 30}), warm_blob);
+    SEPPIA_TEST_CHECK(exact.has_value());
+    SEPPIA_TEST_EQ(*exact, *warm_id);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+
+    const auto too_large = make_blob(400, 3);
+    SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({10, 20, 30, 60}), too_large));
+    SEPPIA_TEST_CHECK(store->meta(*chat_b) != nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{384});
+
+    store.reset();
+    auto reopened = disk::open(tmp.path(), 384, fp);
+    const std::vector<int32_t> chat_c_prompt{10, 20, 30, 60};
+    const auto recovered = reopened->find_prefix(chat_c_prompt, 2);
+    SEPPIA_TEST_CHECK(recovered.has_value());
+    SEPPIA_TEST_EQ(recovered->matched_tokens, 3);
+    SEPPIA_TEST_CHECK(reopened->meta(recovered->id)->entry.warmed_prefix);
+    std::vector<std::byte> out(warm_blob.size());
+    SEPPIA_TEST_CHECK(disk::get(*reopened, recovered->id, out));
+    SEPPIA_TEST_CHECK(out == warm_blob);
+}
+
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
@@ -270,6 +317,7 @@ int main() {
         test_round_trip_and_prefix();
         test_lru_eviction_and_supersede();
         test_persistence_across_reopen();
+        test_warmed_prefix_survives_conversation_parking();
         test_layout_v3_metadata_and_corruption();
     });
 }
