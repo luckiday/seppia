@@ -237,6 +237,100 @@ void test_warmed_prefix_survives_conversation_parking() {
     SEPPIA_TEST_CHECK(out == warm_blob);
 }
 
+void test_warming_replaces_exact_conversation() {
+    test::TempDir tmp("disk_warm_exact");
+    const auto fp = make_fp();
+    auto store = disk::open(tmp.path(), 512, fp);
+
+    auto entry = make_entry({10, 20, 30});
+    const auto ordinary_blob = make_blob(192, 1);
+    const auto ordinary = disk::put(*store, entry, ordinary_blob);
+    SEPPIA_TEST_CHECK(ordinary.has_value());
+    const auto ordinary_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto backup = tmp.child("backup");
+    std::filesystem::copy_file(ordinary_path, backup);
+
+    entry.warmed_prefix = true;
+    const auto warm_blob = make_blob(128, 2);
+    const auto warm = disk::put(*store, entry, warm_blob);
+    SEPPIA_TEST_CHECK(warm.has_value());
+    SEPPIA_TEST_CHECK(store->meta(*ordinary) == nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, warm_blob.size());
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+    store.reset();
+    std::filesystem::rename(backup, ordinary_path);
+    {
+        auto reopened = disk::open(tmp.path(), 512, fp);
+        SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, warm_blob.size());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+    }
+    auto reopened = disk::open(tmp.path(), warm_blob.size(), fp);
+    SEPPIA_TEST_CHECK(!disk::put(*reopened, make_entry({40, 50}), make_blob(1, 3)));
+    const auto hit = reopened->find_prefix(entry.tokens, 1);
+    SEPPIA_TEST_CHECK(hit.has_value());
+    SEPPIA_TEST_CHECK(reopened->meta(hit->id)->entry.warmed_prefix);
+    std::vector<std::byte> out(warm_blob.size());
+    SEPPIA_TEST_CHECK(disk::get(*reopened, hit->id, out));
+    SEPPIA_TEST_CHECK(out == warm_blob);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+}
+
+void test_failed_eviction_does_not_publish() {
+    test::TempDir tmp("disk_evict_failure");
+    auto store = disk::open(tmp.path(), 128, make_fp());
+    const auto blob = make_blob(128, 1);
+    const auto first = disk::put(*store, make_entry({10, 20}), blob);
+    SEPPIA_TEST_CHECK(first.has_value());
+    const auto first_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto backup = tmp.child("backup");
+    std::filesystem::rename(first_path, backup);
+    std::filesystem::create_directory(first_path);
+    std::ofstream(first_path / "blocker").put('x');
+
+    const auto next = make_entry({30, 40});
+    SEPPIA_TEST_CHECK(!disk::put(*store, next, blob));
+    SEPPIA_TEST_CHECK(store->meta(*first) != nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, blob.size());
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{0});
+
+    std::filesystem::remove(first_path / "blocker");
+    std::filesystem::remove(first_path);
+    std::filesystem::rename(backup, first_path);
+    SEPPIA_TEST_CHECK(disk::put(*store, next, blob).has_value());
+    SEPPIA_TEST_CHECK(store->meta(*first) == nullptr);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+}
+
+void test_failed_write_after_eviction() {
+    test::TempDir tmp("disk_write_failure");
+    const auto fp = make_fp();
+    auto store = disk::open(tmp.path(), 128, fp);
+    const auto blob = make_blob(128, 1);
+    const auto next = make_entry({30, 40});
+    const auto probe = disk::put(*store, next, blob);
+    SEPPIA_TEST_CHECK(probe.has_value());
+    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
+    disk::evict(*store, *probe);
+    std::filesystem::create_directory(target);
+
+    const auto first = disk::put(*store, make_entry({10, 20}), blob);
+    SEPPIA_TEST_CHECK(first.has_value());
+    SEPPIA_TEST_CHECK(!disk::put(*store, next, blob));
+    SEPPIA_TEST_CHECK(store->meta(*first) == nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(std::filesystem::directory_iterator(tmp.path())->path(), target);
+    SEPPIA_TEST_EQ(std::distance(std::filesystem::directory_iterator(tmp.path()),
+                                 std::filesystem::directory_iterator{}), std::ptrdiff_t{1});
+
+    std::filesystem::remove(target);
+    SEPPIA_TEST_CHECK(disk::put(*store, next, blob).has_value());
+    store.reset();
+    auto reopened = disk::open(tmp.path(), 128, fp);
+    SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 1);
+    SEPPIA_TEST_CHECK(reopened->find_prefix(next.tokens, 1).has_value());
+}
+
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
@@ -318,6 +412,9 @@ int main() {
         test_lru_eviction_and_supersede();
         test_persistence_across_reopen();
         test_warmed_prefix_survives_conversation_parking();
+        test_warming_replaces_exact_conversation();
+        test_failed_eviction_does_not_publish();
+        test_failed_write_after_eviction();
         test_layout_v3_metadata_and_corruption();
     });
 }
