@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "tier/host/disk.h"
 #include "test_support.h"
 
@@ -331,6 +332,80 @@ void test_failed_write_after_eviction() {
     SEPPIA_TEST_CHECK(reopened->find_prefix(next.tokens, 1).has_value());
 }
 
+void test_failed_warm_replacement_keeps_snapshot() {
+    test::TempDir tmp("disk_warm_replace_failure");
+    const auto fp = make_fp();
+    const auto original = make_blob(128, 1);
+    const auto replacement = make_blob(original.size(), 2);
+    auto entry = make_entry({10, 20, 30});
+    entry.warmed_prefix = true;
+    auto store = disk::open(tmp.path(), original.size(), fp);
+    const auto first = disk::put(*store, entry, original);
+    SEPPIA_TEST_CHECK(first.has_value());
+    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto probe = os::unique_temp_path(target).string();
+    const auto separator = probe.rfind('.');
+    const auto sequence = std::stoull(probe.substr(separator + 1));
+    const auto blocker = probe.substr(0, separator + 1) + std::to_string(sequence + 1);
+    SEPPIA_TEST_CHECK(std::filesystem::create_directory(blocker));
+
+    SEPPIA_TEST_CHECK(!disk::put(*store, entry, replacement));
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, original.size());
+    std::vector<std::byte> out(original.size());
+    SEPPIA_TEST_CHECK(disk::get(*store, *first, out));
+    SEPPIA_TEST_CHECK(out == original);
+
+    std::filesystem::remove(blocker);
+    store.reset();
+    auto reopened = disk::open(tmp.path(), original.size(), fp);
+    const auto hit = reopened->find_prefix(entry.tokens, 1);
+    SEPPIA_TEST_CHECK(hit.has_value());
+    SEPPIA_TEST_CHECK(disk::get(*reopened, hit->id, out));
+    SEPPIA_TEST_CHECK(out == original);
+
+    const auto second = disk::put(*reopened, entry, replacement);
+    SEPPIA_TEST_CHECK(second.has_value());
+    SEPPIA_TEST_CHECK(reopened->meta(hit->id) == nullptr);
+    SEPPIA_TEST_CHECK(disk::get(*reopened, *second, out));
+    SEPPIA_TEST_CHECK(out == replacement);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+    SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, replacement.size());
+}
+
+void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
+    test::TempDir tmp("disk_unremovable_snapshot");
+    const auto blob = make_blob(128, 1);
+    auto store = disk::open(tmp.path(), 2 * blob.size(), make_fp());
+    const auto longer = make_entry({10, 20, 30});
+    const auto bad = disk::put(*store, longer, blob);
+    SEPPIA_TEST_CHECK(bad.has_value());
+    const auto bad_path = std::filesystem::directory_iterator(tmp.path())->path();
+    auto warm = make_entry({10, 20});
+    warm.warmed_prefix = true;
+    const auto good = disk::put(*store, warm, blob);
+    SEPPIA_TEST_CHECK(good.has_value());
+
+    std::filesystem::remove(bad_path);
+    std::filesystem::create_directory(bad_path);
+    const auto blocker = bad_path / "blocker";
+    std::ofstream(blocker).put('x');
+
+    std::vector<std::byte> out(blob.size());
+    SEPPIA_TEST_CHECK(!disk::get(*store, *bad, out));
+    SEPPIA_TEST_CHECK(store->meta(*bad) == nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
+    const auto hit = store->find_prefix(longer.tokens, 1);
+    SEPPIA_TEST_CHECK(hit.has_value());
+    SEPPIA_TEST_EQ(hit->id, *good);
+    SEPPIA_TEST_CHECK(disk::get(*store, hit->id, out));
+    SEPPIA_TEST_CHECK(out == blob);
+
+    std::filesystem::remove(blocker);
+    disk::evict(*store, *bad);
+    SEPPIA_TEST_CHECK(!std::filesystem::exists(bad_path));
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, blob.size());
+}
+
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
@@ -415,6 +490,8 @@ int main() {
         test_warming_replaces_exact_conversation();
         test_failed_eviction_does_not_publish();
         test_failed_write_after_eviction();
+        test_failed_warm_replacement_keeps_snapshot();
+        test_unremovable_snapshot_does_not_hide_shorter_prefix();
         test_layout_v3_metadata_and_corruption();
     });
 }

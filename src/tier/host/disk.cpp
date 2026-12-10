@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -132,12 +133,21 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     }
 
     try {
-        os::atomic_replace(tmp_path, file_path, true);
+        os::atomic_replace(tmp_path, file_path, false);
     } catch (const std::exception&) {
         cleanup();
         return false;
     }
     return true;
+}
+
+bool read_payload(const std::filesystem::path& path, uint64_t offset_bytes,
+                  std::span<std::byte> out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.seekg(static_cast<std::streamoff>(offset_bytes), std::ios::beg);
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return in.good() && static_cast<std::size_t>(in.gcount()) == out.size();
 }
 
 class DiskStore final : public Store {
@@ -161,13 +171,14 @@ class DiskStore final : public Store {
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
                                            int min_tokens) const override {
         std::lock_guard lock(mu_);
-        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true);
+        auto restorable = slots_ | std::views::filter([](const Slot& s) { return s.is_restorable; });
+        return find_longest_prefix(restorable, prompt, min_tokens, Location::disk, true);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override {
         std::lock_guard lock(mu_);
         for (const Slot& s : slots_) {
-            if (s.id == id) return s.meta;
+            if (s.id == id && s.is_restorable) return s.meta;
         }
         return nullptr;
     }
@@ -189,7 +200,7 @@ class DiskStore final : public Store {
             std::size_t warmed_bytes = 0;
             for (const Slot& slot : slots_) {
                 const Entry& stored = slot.meta->entry;
-                if (!stored.warmed_prefix) continue;
+                if (!stored.warmed_prefix || !slot.is_restorable) continue;
                 if (stored.tokens == entry.tokens) return slot.id;
                 warmed_bytes += slot.meta->payload_bytes;
             }
@@ -199,19 +210,22 @@ class DiskStore final : public Store {
         const auto suffix = entry.warmed_prefix ? k_warm_prefix_suffix : ".kv";
         const auto target = dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
                                     os::hex_u64(hash_tokens(entry.tokens)) + suffix);
+        std::size_t replaced_bytes = 0;
         for (std::size_t i = slots_.size(); i > 0; --i) {
             const std::size_t idx = i - 1;
             const Slot& slot = slots_[idx];
+            if (slot.file_path == target) {
+                replaced_bytes = slot.meta->payload_bytes;
+                continue;
+            }
             const Entry& stored = slot.meta->entry;
             const bool superseded = !stored.warmed_prefix &&
                                     is_superseded_by(stored.tokens, entry.tokens);
-            if ((slot.file_path == target || superseded) && !erase_at_locked(idx, true)) {
-                return std::nullopt;
-            }
+            if (superseded && !erase_at_locked(idx)) return std::nullopt;
         }
 
-        while (used_bytes_ > remaining_bytes) {
-            if (!evict_lru_locked(entry.warmed_prefix)) return std::nullopt;
+        while (used_bytes_ - replaced_bytes > remaining_bytes) {
+            if (!evict_lru_locked(entry.warmed_prefix, target)) return std::nullopt;
         }
 
         const uint64_t tick = ++clock_;
@@ -223,21 +237,25 @@ class DiskStore final : public Store {
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
 
-        if (!write_atomic(target, hdr, entry, blob)) return std::nullopt;
-
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
             entry.drafter_context.size() * sizeof(int32_t) +
             entry.runtime_metadata.size() * sizeof(int32_t);
-        const uint64_t id = next_id_++;
+        const uint64_t id = next_id_;
         auto m = std::make_shared<const Meta>(Meta{
             id,
             std::move(entry),
             blob.size(),
             Location::disk,
         });
-        slots_.push_back(Slot{id, target, payload_offset, tick, std::move(m)});
-        used_bytes_ += blob.size();
+        Slot next{id, target, payload_offset, tick, std::move(m)};
+        if (!write_atomic(target, hdr, next.meta->entry, blob)) return std::nullopt;
+
+        const auto replaced = std::ranges::find(slots_, target, &Slot::file_path);
+        if (replaced == slots_.end()) slots_.push_back(std::move(next));
+        else *replaced = std::move(next);
+        used_bytes_ = used_bytes_ - replaced_bytes + blob.size();
+        ++next_id_;
         return id;
     }
 
@@ -245,25 +263,15 @@ class DiskStore final : public Store {
         std::lock_guard lock(mu_);
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
-        if (it == slots_.end()) return false;
+        if (it == slots_.end() || !it->is_restorable) return false;
         if (out_blob.size() != it->meta->payload_bytes) {
             throw std::invalid_argument(
                 "tier::disk::restore_bytes: out_blob size mismatch payload_bytes");
         }
 
-        if (!out_blob.empty()) {
-            std::ifstream in(it->file_path, std::ios::binary);
-            if (!in.is_open()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), false);
-                return false;
-            }
-            in.seekg(static_cast<std::streamoff>(it->payload_offset_bytes), std::ios::beg);
-            in.read(reinterpret_cast<char*>(out_blob.data()),
-                    static_cast<std::streamsize>(out_blob.size()));
-            if (!in.good() || static_cast<std::size_t>(in.gcount()) != out_blob.size()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), true);
-                return false;
-            }
+        if (!out_blob.empty() && !read_payload(it->file_path, it->payload_offset_bytes, out_blob)) {
+            discard_at_locked(static_cast<std::size_t>(it - slots_.begin()));
+            return false;
         }
 
         it->last_used_tick = ++clock_;
@@ -277,7 +285,7 @@ class DiskStore final : public Store {
         std::lock_guard lock(mu_);
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].id == id) {
-                erase_at_locked(i, true);
+                erase_at_locked(i);
                 return;
             }
         }
@@ -285,12 +293,9 @@ class DiskStore final : public Store {
 
     void clear() override {
         std::lock_guard lock(mu_);
-        for (const Slot& s : slots_) {
-            std::error_code ec;
-            std::filesystem::remove(s.file_path, ec);
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            discard_at_locked(i - 1);
         }
-        slots_.clear();
-        used_bytes_ = 0;
     }
 
     Stats stats() const override {
@@ -307,6 +312,7 @@ class DiskStore final : public Store {
         uint64_t payload_offset_bytes = 0;
         uint64_t last_used_tick = 0;
         std::shared_ptr<const Meta> meta;
+        bool is_restorable = true;
     };
 
     struct LoadedEntry {
@@ -318,31 +324,36 @@ class DiskStore final : public Store {
         Entry entry;
     };
 
-    bool erase_at_locked(std::size_t idx, bool unlink_file) {
+    bool erase_at_locked(std::size_t idx) {
         const Slot& slot = slots_[idx];
-        if (unlink_file) {
-            std::error_code ec;
-            std::filesystem::remove(slot.file_path, ec);
-            if (ec) return false;
-        }
+        std::error_code ec;
+        std::filesystem::remove(slot.file_path, ec);
+        if (ec) return false;
         used_bytes_ -= slot.meta->payload_bytes;
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
         return true;
     }
 
-    bool evict_lru_locked(bool allow_warmed_prefix) {
+    void discard_at_locked(std::size_t idx) {
+        if (!erase_at_locked(idx)) slots_[idx].is_restorable = false;
+    }
+
+    bool evict_lru_locked(bool allow_warmed_prefix,
+                          const std::filesystem::path& protected_path = {}) {
+        const auto priority = [](const Slot& slot) {
+            return std::pair{slot.is_restorable && slot.meta->entry.warmed_prefix,
+                             slot.last_used_tick};
+        };
         std::size_t best = slots_.size();
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             const Slot& slot = slots_[i];
-            const bool warmed = slot.meta->entry.warmed_prefix;
-            if (warmed && !allow_warmed_prefix) continue;
-            if (best == slots_.size() ||
-                std::pair{warmed, slot.last_used_tick} <
-                    std::pair{slots_[best].meta->entry.warmed_prefix, slots_[best].last_used_tick}) {
+            if (slot.file_path == protected_path ||
+                (!allow_warmed_prefix && priority(slot).first)) continue;
+            if (best == slots_.size() || priority(slot) < priority(slots_[best])) {
                 best = i;
             }
         }
-        if (best == slots_.size() || !erase_at_locked(best, true)) return false;
+        if (best == slots_.size() || !erase_at_locked(best)) return false;
         perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
         return true;
     }
