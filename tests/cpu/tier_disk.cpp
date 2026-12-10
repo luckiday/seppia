@@ -191,6 +191,12 @@ void test_persistence_across_reopen() {
     }
 }
 
+void expect_blob(Store& store, uint64_t id, std::span<const std::byte> expected) {
+    std::vector<std::byte> out(expected.size());
+    SEPPIA_TEST_CHECK(disk::get(store, id, out));
+    SEPPIA_TEST_CHECK(std::equal(out.begin(), out.end(), expected.begin(), expected.end()));
+}
+
 void test_warmed_prefix_survives_conversation_parking() {
     test::TempDir tmp("disk_warm");
     const auto fp = make_fp();
@@ -233,9 +239,7 @@ void test_warmed_prefix_survives_conversation_parking() {
     SEPPIA_TEST_CHECK(recovered.has_value());
     SEPPIA_TEST_EQ(recovered->matched_tokens, 3);
     SEPPIA_TEST_CHECK(reopened->meta(recovered->id)->entry.warmed_prefix);
-    std::vector<std::byte> out(warm_blob.size());
-    SEPPIA_TEST_CHECK(disk::get(*reopened, recovered->id, out));
-    SEPPIA_TEST_CHECK(out == warm_blob);
+    expect_blob(*reopened, recovered->id, warm_blob);
 }
 
 void test_warming_replaces_exact_conversation() {
@@ -271,9 +275,7 @@ void test_warming_replaces_exact_conversation() {
     const auto hit = reopened->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(hit.has_value());
     SEPPIA_TEST_CHECK(reopened->meta(hit->id)->entry.warmed_prefix);
-    std::vector<std::byte> out(warm_blob.size());
-    SEPPIA_TEST_CHECK(disk::get(*reopened, hit->id, out));
-    SEPPIA_TEST_CHECK(out == warm_blob);
+    expect_blob(*reopened, hit->id, warm_blob);
     SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
 }
 
@@ -351,23 +353,19 @@ void test_failed_warm_replacement_keeps_snapshot() {
 
     SEPPIA_TEST_CHECK(!disk::put(*store, entry, replacement));
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, original.size());
-    std::vector<std::byte> out(original.size());
-    SEPPIA_TEST_CHECK(disk::get(*store, *first, out));
-    SEPPIA_TEST_CHECK(out == original);
+    expect_blob(*store, *first, original);
 
     std::filesystem::remove(blocker);
     store.reset();
     auto reopened = disk::open(tmp.path(), original.size(), fp);
     const auto hit = reopened->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(hit.has_value());
-    SEPPIA_TEST_CHECK(disk::get(*reopened, hit->id, out));
-    SEPPIA_TEST_CHECK(out == original);
+    expect_blob(*reopened, hit->id, original);
 
     const auto second = disk::put(*reopened, entry, replacement);
     SEPPIA_TEST_CHECK(second.has_value());
     SEPPIA_TEST_CHECK(reopened->meta(hit->id) == nullptr);
-    SEPPIA_TEST_CHECK(disk::get(*reopened, *second, out));
-    SEPPIA_TEST_CHECK(out == replacement);
+    expect_blob(*reopened, *second, replacement);
     SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
     SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, replacement.size());
 }
@@ -393,12 +391,12 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
     std::vector<std::byte> out(blob.size());
     SEPPIA_TEST_CHECK(!disk::get(*store, *bad, out));
     SEPPIA_TEST_CHECK(store->meta(*bad) == nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
     const auto hit = store->find_prefix(longer.tokens, 1);
     SEPPIA_TEST_CHECK(hit.has_value());
     SEPPIA_TEST_EQ(hit->id, *good);
-    SEPPIA_TEST_CHECK(disk::get(*store, hit->id, out));
-    SEPPIA_TEST_CHECK(out == blob);
+    expect_blob(*store, hit->id, blob);
 
     std::filesystem::remove(blocker);
     disk::evict(*store, *bad);
